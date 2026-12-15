@@ -4,7 +4,9 @@ const cors = require('cors');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const mongoose = require('mongoose');
+const nodemailer = require('nodemailer');
 const connectDB = require('./db');
 
 const app = express();
@@ -38,6 +40,27 @@ const upload = multer({
   limits: { fileSize: 100 * 1024 * 1024 } // حد 100 ميجابايت
 });
 
+// إعداد إرسال البريد الإلكتروني (Gmail SMTP)
+const transporter = nodemailer.createTransport({
+  service: 'gmail',
+  auth: {
+    user: process.env.MAIL_USER,
+    pass: process.env.MAIL_PASS
+  }
+});
+
+function hashPassword(password) {
+  return crypto.createHash('sha256').update(String(password)).digest('hex');
+}
+
+function makeHandle(email, name) {
+  const base = (String(email || '').split('@')[0] || String(name || 'user'))
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, '')
+    .slice(0, 18);
+  return '@' + (base || ('sodana_' + Math.floor(1000 + Math.random() * 9000)));
+}
+
 // === Models ===
 const postSchema = new mongoose.Schema({
   text: { type: String, default: '' },
@@ -66,7 +89,12 @@ const postSchema = new mongoose.Schema({
 
 const userSchema = new mongoose.Schema({
   user: { type: String, unique: true, required: true },
+  email: { type: String, index: true, sparse: true },
+  passwordHash: { type: String },
   name: String,
+  country: String,
+  gender: String,
+  age: String,
   city: String,
   bio: String,
   pic: String,
@@ -80,16 +108,216 @@ const followSchema = new mongoose.Schema({
   time: { type: Number, default: Date.now }
 });
 
+const otpSchema = new mongoose.Schema({
+  email: { type: String, required: true, index: true },
+  purpose: { type: String, required: true }, // 'signup' | 'forgot'
+  code: { type: String, required: true },
+  expiresAt: { type: Number, required: true }
+});
+
+const messageStoreSchema = new mongoose.Schema({
+  handle: { type: String, unique: true, required: true },
+  chats: { type: mongoose.Schema.Types.Mixed, default: {} }
+});
+
+const notifStoreSchema = new mongoose.Schema({
+  handle: { type: String, unique: true, required: true },
+  list: { type: Array, default: [] }
+});
+
 const Post = mongoose.model('Post', postSchema);
 const User = mongoose.model('User', userSchema);
 const Follow = mongoose.model('Follow', followSchema);
+const OtpCode = mongoose.model('OtpCode', otpSchema);
+const MessageStore = mongoose.model('MessageStore', messageStoreSchema);
+const NotifStore = mongoose.model('NotifStore', notifStoreSchema);
 
 // === Routes ===
 app.get('/', (req, res) => {
   res.json({ status: 'ok', message: 'سيرفر سودانا شغال ✅' });
 });
 
-// جلب كل الفيديوهات من الأحدث للأقدم
+// === Auth & Verification Routes ===
+app.post('/api/auth/send-code', async (req, res) => {
+  try {
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const purpose = req.body.purpose === 'forgot' ? 'forgot' : 'signup';
+    if (!email) {
+      return res.status(400).json({ error: 'البريد الإلكتروني مطلوب' });
+    }
+
+    if (purpose === 'forgot') {
+      const existing = await User.findOne({ email });
+      if (!existing) {
+        return res.status(404).json({ error: 'لا يوجد حساب مسجل بهذا البريد' });
+      }
+    }
+
+    const code = String(Math.floor(100000 + Math.random() * 900000));
+    const expiresAt = Date.now() + 10 * 60 * 1000; // 10 دقائق
+
+    await OtpCode.findOneAndUpdate(
+      { email, purpose },
+      { $set: { code, expiresAt } },
+      { upsert: true, new: true }
+    );
+
+    if (!process.env.MAIL_USER || !process.env.MAIL_PASS) {
+      return res.status(500).json({ error: 'إعدادات البريد الإلكتروني (MAIL_USER / MAIL_PASS) غير مضافة في السيرفر' });
+    }
+
+    await transporter.sendMail({
+      from: `"سودانا" <${process.env.MAIL_USER}>`,
+      to: email,
+      subject: purpose === 'forgot' ? 'رمز استعادة كلمة السر - سودانا' : 'رمز تأكيد الحساب - سودانا',
+      html: `
+        <div dir="rtl" style="font-family:sans-serif;line-height:1.7">
+          <h2>تطبيق سودانا 🇸🇩</h2>
+          <p>${purpose === 'forgot' ? 'رمز استعادة كلمة السر هو:' : 'رمز تأكيد إنشاء الحساب هو:'}</p>
+          <div style="font-size:28px;font-weight:bold;letter-spacing:6px;background:#f4f6f5;padding:12px 20px;display:inline-block;border-radius:10px;">${code}</div>
+          <p style="color:#666;font-size:13px;">الرمز صالح لمدة 10 دقائق.</p>
+        </div>
+      `
+    });
+
+    res.json({ ok: true, message: 'تم إرسال رمز التحقق إلى بريدك' });
+  } catch (err) {
+    console.error('send-code error:', err);
+    res.status(500).json({ error: 'فشل إرسال رمز التحقق للبريد' });
+  }
+});
+
+app.post('/api/auth/verify-code', async (req, res) => {
+  try {
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const code = String(req.body.code || '').trim();
+    const purpose = req.body.purpose === 'forgot' ? 'forgot' : 'signup';
+
+    const record = await OtpCode.findOne({ email, purpose });
+    if (!record || record.code !== code) {
+      return res.status(400).json({ error: 'رمز التحقق غير صحيح' });
+    }
+    if (Date.now() > record.expiresAt) {
+      return res.status(400).json({ error: 'انتهت صلاحية رمز التحقق، أعد الإرسال' });
+    }
+
+    res.json({ ok: true, verified: true });
+  } catch (err) {
+    res.status(500).json({ error: 'فشل التحقق من الرمز' });
+  }
+});
+
+app.post('/api/auth/signup', async (req, res) => {
+  try {
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+    const code = String(req.body.code || '').trim();
+    const name = String(req.body.name || '').trim();
+
+    if (!email || !password || !name) {
+      return res.status(400).json({ error: 'الاسم والبريد وكلمة السر مطلوبة' });
+    }
+
+    if (code) {
+      const record = await OtpCode.findOne({ email, purpose: 'signup' });
+      if (!record || record.code !== code || Date.now() > record.expiresAt) {
+        return res.status(400).json({ error: 'رمز التحقق غير صحيح أو منتهي الصلاحية' });
+      }
+      await OtpCode.deleteOne({ _id: record._id });
+    }
+
+    const existsByEmail = await User.findOne({ email });
+    if (existsByEmail) {
+      return res.status(409).json({ error: 'هذا البريد مسجل مسبقاً، قم بتسجيل الدخول' });
+    }
+
+    let handle = makeHandle(email, name);
+    const existsByHandle = await User.findOne({ user: handle });
+    if (existsByHandle) {
+      handle = handle + '_' + Math.floor(10 + Math.random() * 89);
+    }
+
+    const created = await User.create({
+      user: handle,
+      email,
+      passwordHash: hashPassword(password),
+      name,
+      country: req.body.country || 'السودان',
+      gender: req.body.gender || '',
+      age: req.body.age || '',
+      city: req.body.city || 'السودان',
+      bio: '',
+      pic: '',
+      followersNum: 0,
+      likesNum: 0
+    });
+
+    const safeUser = created.toObject();
+    delete safeUser.passwordHash;
+    res.status(201).json({ ok: true, user: safeUser });
+  } catch (err) {
+    console.error('signup error:', err);
+    res.status(500).json({ error: 'فشل إنشاء الحساب' });
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+
+    if (!email || !password) {
+      return res.status(400).json({ error: 'البريد وكلمة السر مطلوبان' });
+    }
+
+    const found = await User.findOne({ email });
+    if (!found || !found.passwordHash || found.passwordHash !== hashPassword(password)) {
+      return res.status(401).json({ error: 'البريد الإلكتروني أو كلمة السر غير صحيحة' });
+    }
+
+    const safeUser = found.toObject();
+    delete safeUser.passwordHash;
+    res.json({ ok: true, user: safeUser });
+  } catch (err) {
+    res.status(500).json({ error: 'فشل تسجيل الدخول' });
+  }
+});
+
+app.post('/api/auth/reset-password', async (req, res) => {
+  try {
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const code = String(req.body.code || '').trim();
+    const newPassword = String(req.body.newPassword || '');
+
+    if (!email || !newPassword) {
+      return res.status(400).json({ error: 'البريد وكلمة السر الجديدة مطلوبة' });
+    }
+
+    if (code) {
+      const record = await OtpCode.findOne({ email, purpose: 'forgot' });
+      if (!record || record.code !== code || Date.now() > record.expiresAt) {
+        return res.status(400).json({ error: 'رمز التحقق غير صحيح أو منتهي الصلاحية' });
+      }
+      await OtpCode.deleteOne({ _id: record._id });
+    }
+
+    const updated = await User.findOneAndUpdate(
+      { email },
+      { $set: { passwordHash: hashPassword(newPassword) } },
+      { new: true }
+    );
+
+    if (!updated) {
+      return res.status(404).json({ error: 'الحساب غير موجود' });
+    }
+
+    res.json({ ok: true, message: 'تم تحديث كلمة السر بنجاح' });
+  } catch (err) {
+    res.status(500).json({ error: 'فشل تحديث كلمة السر' });
+  }
+});
+
+// === Posts Routes ===
 app.get('/api/posts', async (req, res) => {
   try {
     const posts = await Post.find().sort({ time: -1 });
@@ -99,7 +327,6 @@ app.get('/api/posts', async (req, res) => {
   }
 });
 
-// نشر فيديو جديد
 app.post('/api/posts', upload.single('video'), async (req, res) => {
   try {
     if (!req.file) {
@@ -125,13 +352,11 @@ app.post('/api/posts', upload.single('video'), async (req, res) => {
   }
 });
 
-// حذف فيديو
 app.delete('/api/posts/:id', async (req, res) => {
   try {
     const post = await Post.findByIdAndDelete(req.params.id);
     if (!post) return res.status(404).json({ error: 'الفيديو غير موجود' });
 
-    // محاولة حذف الملف من مجلد uploads لو كان محلياً
     if (post.videoUrl && post.videoUrl.includes('/uploads/')) {
       const fileName = post.videoUrl.split('/uploads/')[1];
       const filePath = path.join(uploadDir, fileName);
@@ -144,7 +369,6 @@ app.delete('/api/posts/:id', async (req, res) => {
   }
 });
 
-// لايك / إلغاء لايك
 app.post('/api/posts/:id/like', async (req, res) => {
   try {
     const delta = req.body.liked ? 1 : -1;
@@ -160,7 +384,6 @@ app.post('/api/posts/:id/like', async (req, res) => {
   }
 });
 
-// إضافة تعليق
 app.post('/api/posts/:id/comment', async (req, res) => {
   try {
     const comment = {
@@ -182,14 +405,25 @@ app.post('/api/posts/:id/comment', async (req, res) => {
   }
 });
 
-// حفظ / تحديث بيانات مستخدم
+// === Users & Follow Routes ===
+app.get('/api/users', async (req, res) => {
+  try {
+    const users = await User.find({}, { passwordHash: 0 });
+    res.json(users);
+  } catch (err) {
+    res.status(500).json({ error: 'فشل جلب المستخدمين' });
+  }
+});
+
 app.post('/api/users', async (req, res) => {
   try {
     if (!req.body.user) return res.status(400).json({ error: 'user مطلوب' });
+    const safeBody = { ...req.body };
+    delete safeBody.passwordHash;
     const updated = await User.findOneAndUpdate(
       { user: req.body.user },
-      { $set: req.body },
-      { upsert: true, new: true }
+      { $set: safeBody },
+      { upsert: true, new: true, projection: { passwordHash: 0 } }
     );
     res.json(updated);
   } catch (err) {
@@ -197,7 +431,6 @@ app.post('/api/users', async (req, res) => {
   }
 });
 
-// متابعة / إلغاء متابعة
 app.post('/api/follow', async (req, res) => {
   try {
     const { follower, following, follow } = req.body;
@@ -215,6 +448,89 @@ app.post('/api/follow', async (req, res) => {
     res.json({ ok: true, following: !!follow });
   } catch (err) {
     res.status(500).json({ error: 'فشل تحديث المتابعة' });
+  }
+});
+
+app.post('/api/follows', async (req, res) => {
+  try {
+    const { handle, follows } = req.body;
+    if (!handle || !follows || typeof follows !== 'object') {
+      return res.status(400).json({ error: 'بيانات المتابعة غير مكتملة' });
+    }
+    await Follow.deleteMany({ follower: handle });
+    const docs = Object.keys(follows)
+      .filter(k => follows[k])
+      .map(following => ({ follower: handle, following, time: Date.now() }));
+    if (docs.length) await Follow.insertMany(docs);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: 'فشل حفظ المتابعات' });
+  }
+});
+
+app.get('/api/followers', async (req, res) => {
+  try {
+    const handle = req.query.handle;
+    if (!handle) return res.status(400).json({ error: 'handle مطلوب' });
+    const rows = await Follow.find({ following: handle });
+    res.json({ followers: rows.map(r => r.follower) });
+  } catch (err) {
+    res.status(500).json({ error: 'فشل جلب المتابعين' });
+  }
+});
+
+// === Messages & Notifications Sync Routes ===
+app.get('/api/messages', async (req, res) => {
+  try {
+    const handle = req.query.handle;
+    if (!handle) return res.status(400).json({ error: 'handle مطلوب' });
+    const doc = await MessageStore.findOne({ handle });
+    res.json(doc ? doc.chats : {});
+  } catch (err) {
+    res.status(500).json({ error: 'فشل جلب الرسائل' });
+  }
+});
+
+app.post('/api/messages', async (req, res) => {
+  try {
+    const { handle, chats } = req.body;
+    if (!handle) return res.status(400).json({ error: 'handle مطلوب' });
+    await MessageStore.findOneAndUpdate(
+      { handle },
+      { $set: { handle, chats: chats || {} } },
+      { upsert: true }
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: 'فشل حفظ الرسائل' });
+  }
+});
+
+app.get('/api/notifications', async (req, res) => {
+  try {
+    const handle = req.query.handle;
+    if (!handle) return res.status(400).json({ error: 'handle مطلوب' });
+    const doc = await NotifStore.findOne({ handle });
+    res.json({ list: doc ? doc.list : [] });
+  } catch (err) {
+    res.status(500).json({ error: 'فشل جلب الإشعارات' });
+  }
+});
+
+app.post('/api/notifications', async (req, res) => {
+  try {
+    const { handle, list } = req.body;
+    if (!handle) return res.status(400).json({ error: 'handle مطلوب' });
+    if (Array.isArray(list)) {
+      await NotifStore.findOneAndUpdate(
+        { handle },
+        { $set: { handle, list } },
+        { upsert: true }
+      );
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: 'فشل حفظ الإشعارات' });
   }
 });
 
