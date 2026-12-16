@@ -59,7 +59,8 @@ async function sendOtpEmailViaAppsScript(toEmail, subject, html) {
 
   const response = await fetch(scriptUrl, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    redirect: 'follow',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
     body: JSON.stringify({
       to: toEmail,
       subject,
@@ -68,13 +69,20 @@ async function sendOtpEmailViaAppsScript(toEmail, subject, html) {
   });
 
   const text = await response.text();
+
+  if (text.trim().startsWith('<!DOCTYPE') || text.trim().startsWith('<html')) {
+    throw new Error('Apps Script رفض الوصول: تأكد من نشر السكربت كـ Web app بصلاحية Anyone');
+  }
+
   let data = {};
   try {
     data = JSON.parse(text);
-  } catch (_) {}
+  } catch (_) {
+    throw new Error(`رد غير متوقع من Apps Script: ${text.slice(0, 120)}`);
+  }
 
   if (!response.ok || data.ok === false) {
-    throw new Error(data.error || text || 'فشل إرسال رمز التحقق للبريد');
+    throw new Error(data.error || 'فشل إرسال رمز التحقق للبريد');
   }
 }
 
