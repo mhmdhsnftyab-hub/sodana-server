@@ -42,11 +42,16 @@ const upload = multer({
 
 // إعداد إرسال البريد الإلكتروني (Gmail SMTP)
 const transporter = nodemailer.createTransport({
-  service: 'gmail',
+  host: 'smtp.gmail.com',
+  port: 587,
+  secure: false, // true للمنفذ 465، و false للمنفذ 587
   auth: {
     user: process.env.MAIL_USER,
     pass: process.env.MAIL_PASS
-  }
+  },
+  connectionTimeout: 10000,
+  greetingTimeout: 10000,
+  socketTimeout: 15000
 });
 
 function hashPassword(password) {
