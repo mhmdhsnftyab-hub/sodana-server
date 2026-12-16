@@ -51,6 +51,33 @@ function makeHandle(email, name) {
   return '@' + (base || ('sodana_' + Math.floor(1000 + Math.random() * 9000)));
 }
 
+async function sendOtpEmailViaAppsScript(toEmail, subject, html) {
+  const scriptUrl = process.env.APPS_SCRIPT_URL;
+  if (!scriptUrl) {
+    throw new Error('إعدادات البريد الإلكتروني (APPS_SCRIPT_URL) غير مضافة في السيرفر');
+  }
+
+  const response = await fetch(scriptUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      to: toEmail,
+      subject,
+      html
+    })
+  });
+
+  const text = await response.text();
+  let data = {};
+  try {
+    data = JSON.parse(text);
+  } catch (_) {}
+
+  if (!response.ok || data.ok === false) {
+    throw new Error(data.error || text || 'فشل إرسال رمز التحقق للبريد');
+  }
+}
+
 // === Models ===
 const postSchema = new mongoose.Schema({
   text: { type: String, default: '' },
@@ -152,45 +179,29 @@ app.post('/api/auth/send-code', async (req, res) => {
       { upsert: true, new: true }
     );
 
-    if (!process.env.RESEND_API_KEY) {
-      return res.status(500).json({ error: 'إعدادات البريد الإلكتروني (RESEND_API_KEY) غير مضافة في السيرفر' });
+    if (!process.env.APPS_SCRIPT_URL) {
+      return res.status(500).json({ error: 'إعدادات البريد الإلكتروني (APPS_SCRIPT_URL) غير مضافة في السيرفر' });
     }
 
-    const fromAddress = process.env.MAIL_FROM || 'Sodana <onboarding@resend.dev>';
+    const subject = purpose === 'forgot'
+      ? 'رمز استعادة كلمة السر - سودانا'
+      : 'رمز تأكيد الحساب - سودانا';
 
-    const resendResponse = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${process.env.RESEND_API_KEY}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        from: fromAddress,
-        to: [email],
-        subject: purpose === 'forgot' ? 'رمز استعادة كلمة السر - سودانا' : 'رمز تأكيد الحساب - سودانا',
-        html: `
-          <div dir="rtl" style="font-family:sans-serif;line-height:1.7">
-            <h2>تطبيق سودانا 🇸🇩</h2>
-            <p>${purpose === 'forgot' ? 'رمز استعادة كلمة السر هو:' : 'رمز تأكيد إنشاء الحساب هو:'}</p>
-            <div style="font-size:28px;font-weight:bold;letter-spacing:6px;background:#f4f6f5;padding:12px 20px;display:inline-block;border-radius:10px;">${code}</div>
-            <p style="color:#666;font-size:13px;">الرمز صالح لمدة 10 دقائق.</p>
-          </div>
-        `
-      })
-    });
+    const html = `
+      <div dir="rtl" style="font-family:sans-serif;line-height:1.7">
+        <h2>تطبيق سودانا 🇸🇩</h2>
+        <p>${purpose === 'forgot' ? 'رمز استعادة كلمة السر هو:' : 'رمز تأكيد إنشاء الحساب هو:'}</p>
+        <div style="font-size:28px;font-weight:bold;letter-spacing:6px;background:#f4f6f5;padding:12px 20px;display:inline-block;border-radius:10px;">${code}</div>
+        <p style="color:#666;font-size:13px;">الرمز صالح لمدة 10 دقائق.</p>
+      </div>
+    `;
 
-    const resendData = await resendResponse.json();
-    if (!resendResponse.ok) {
-      console.error('Resend API error:', resendData);
-      return res.status(500).json({
-        error: resendData.message || 'فشل إرسال رمز التحقق للبريد'
-      });
-    }
+    await sendOtpEmailViaAppsScript(email, subject, html);
 
     res.json({ ok: true, message: 'تم إرسال رمز التحقق إلى بريدك' });
   } catch (err) {
     console.error('send-code error:', err);
-    res.status(500).json({ error: 'فشل إرسال رمز التحقق للبريد' });
+    res.status(500).json({ error: err.message || 'فشل إرسال رمز التحقق للبريد' });
   }
 });
 
