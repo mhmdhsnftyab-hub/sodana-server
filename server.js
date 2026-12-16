@@ -6,7 +6,6 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const mongoose = require('mongoose');
-const nodemailer = require('nodemailer');
 const connectDB = require('./db');
 
 const app = express();
@@ -38,20 +37,6 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   limits: { fileSize: 100 * 1024 * 1024 } // حد 100 ميجابايت
-});
-
-// إعداد إرسال البريد الإلكتروني (Gmail SMTP)
-const transporter = nodemailer.createTransport({
-  host: 'smtp.gmail.com',
-  port: 587,
-  secure: false, // true للمنفذ 465، و false للمنفذ 587
-  auth: {
-    user: process.env.MAIL_USER,
-    pass: process.env.MAIL_PASS
-  },
-  connectionTimeout: 10000,
-  greetingTimeout: 10000,
-  socketTimeout: 15000
 });
 
 function hashPassword(password) {
@@ -167,23 +152,40 @@ app.post('/api/auth/send-code', async (req, res) => {
       { upsert: true, new: true }
     );
 
-    if (!process.env.MAIL_USER || !process.env.MAIL_PASS) {
-      return res.status(500).json({ error: 'إعدادات البريد الإلكتروني (MAIL_USER / MAIL_PASS) غير مضافة في السيرفر' });
+    if (!process.env.RESEND_API_KEY) {
+      return res.status(500).json({ error: 'إعدادات البريد الإلكتروني (RESEND_API_KEY) غير مضافة في السيرفر' });
     }
 
-    await transporter.sendMail({
-      from: `"سودانا" <${process.env.MAIL_USER}>`,
-      to: email,
-      subject: purpose === 'forgot' ? 'رمز استعادة كلمة السر - سودانا' : 'رمز تأكيد الحساب - سودانا',
-      html: `
-        <div dir="rtl" style="font-family:sans-serif;line-height:1.7">
-          <h2>تطبيق سودانا 🇸🇩</h2>
-          <p>${purpose === 'forgot' ? 'رمز استعادة كلمة السر هو:' : 'رمز تأكيد إنشاء الحساب هو:'}</p>
-          <div style="font-size:28px;font-weight:bold;letter-spacing:6px;background:#f4f6f5;padding:12px 20px;display:inline-block;border-radius:10px;">${code}</div>
-          <p style="color:#666;font-size:13px;">الرمز صالح لمدة 10 دقائق.</p>
-        </div>
-      `
+    const fromAddress = process.env.MAIL_FROM || 'Sodana <onboarding@resend.dev>';
+
+    const resendResponse = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${process.env.RESEND_API_KEY}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        from: fromAddress,
+        to: [email],
+        subject: purpose === 'forgot' ? 'رمز استعادة كلمة السر - سودانا' : 'رمز تأكيد الحساب - سودانا',
+        html: `
+          <div dir="rtl" style="font-family:sans-serif;line-height:1.7">
+            <h2>تطبيق سودانا 🇸🇩</h2>
+            <p>${purpose === 'forgot' ? 'رمز استعادة كلمة السر هو:' : 'رمز تأكيد إنشاء الحساب هو:'}</p>
+            <div style="font-size:28px;font-weight:bold;letter-spacing:6px;background:#f4f6f5;padding:12px 20px;display:inline-block;border-radius:10px;">${code}</div>
+            <p style="color:#666;font-size:13px;">الرمز صالح لمدة 10 دقائق.</p>
+          </div>
+        `
+      })
     });
+
+    const resendData = await resendResponse.json();
+    if (!resendResponse.ok) {
+      console.error('Resend API error:', resendData);
+      return res.status(500).json({
+        error: resendData.message || 'فشل إرسال رمز التحقق للبريد'
+      });
+    }
 
     res.json({ ok: true, message: 'تم إرسال رمز التحقق إلى بريدك' });
   } catch (err) {
