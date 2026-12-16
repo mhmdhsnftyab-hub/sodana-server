@@ -51,38 +51,32 @@ function makeHandle(email, name) {
   return '@' + (base || ('sodana_' + Math.floor(1000 + Math.random() * 9000)));
 }
 
-async function sendOtpEmailViaAppsScript(toEmail, subject, html) {
-  const scriptUrl = process.env.APPS_SCRIPT_URL;
-  if (!scriptUrl) {
-    throw new Error('إعدادات البريد الإلكتروني (APPS_SCRIPT_URL) غير مضافة في السيرفر');
+async function sendOtpEmail(toEmail, subject, html) {
+  const apiKey = String(process.env.RESEND_API_KEY || '').trim();
+  if (!apiKey) {
+    throw new Error('إعدادات البريد الإلكتروني (RESEND_API_KEY) غير مضافة في السيرفر');
   }
 
-  const response = await fetch(scriptUrl, {
+  const fromAddress = String(process.env.MAIL_FROM || 'سودانا <onboarding@resend.dev>').trim();
+
+  const response = await fetch('https://api.resend.com/emails', {
     method: 'POST',
-    redirect: 'follow',
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    headers: {
+      'Authorization': `Bearer ${apiKey}`,
+      'Content-Type': 'application/json'
+    },
     body: JSON.stringify({
-      to: toEmail,
+      from: fromAddress,
+      to: [toEmail],
       subject,
       html
     })
   });
 
-  const text = await response.text();
+  const data = await response.json().catch(() => ({}));
 
-  if (text.trim().startsWith('<!DOCTYPE') || text.trim().startsWith('<html')) {
-    throw new Error('Apps Script رفض الوصول: تأكد من نشر السكربت كـ Web app بصلاحية Anyone');
-  }
-
-  let data = {};
-  try {
-    data = JSON.parse(text);
-  } catch (_) {
-    throw new Error(`رد غير متوقع من Apps Script: ${text.slice(0, 120)}`);
-  }
-
-  if (!response.ok || data.ok === false) {
-    throw new Error(data.error || 'فشل إرسال رمز التحقق للبريد');
+  if (!response.ok) {
+    throw new Error(data.message || data.error || 'فشل إرسال رمز التحقق عبر Resend');
   }
 }
 
@@ -187,8 +181,8 @@ app.post('/api/auth/send-code', async (req, res) => {
       { upsert: true, new: true }
     );
 
-    if (!process.env.APPS_SCRIPT_URL) {
-      return res.status(500).json({ error: 'إعدادات البريد الإلكتروني (APPS_SCRIPT_URL) غير مضافة في السيرفر' });
+    if (!process.env.RESEND_API_KEY) {
+      return res.status(500).json({ error: 'إعدادات البريد الإلكتروني (RESEND_API_KEY) غير مضافة في السيرفر' });
     }
 
     const subject = purpose === 'forgot'
@@ -204,7 +198,7 @@ app.post('/api/auth/send-code', async (req, res) => {
       </div>
     `;
 
-    await sendOtpEmailViaAppsScript(email, subject, html);
+    await sendOtpEmail(email, subject, html);
 
     res.json({ ok: true, message: 'تم إرسال رمز التحقق إلى بريدك' });
   } catch (err) {
