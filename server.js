@@ -223,6 +223,9 @@ app.get('/', (req, res) => {
   });
 });
 
+// تحويل مختصر لصفحة QR
+app.get('/qr', (req, res) => res.redirect('/api/otp/qr'));
+
 // === WhatsApp OTP Routes ===
 app.get('/api/otp/qr', (req, res) => {
   if (isWaReady) {
