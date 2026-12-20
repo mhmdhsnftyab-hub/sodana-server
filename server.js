@@ -1,4 +1,4 @@
-// server.js - سيرفر سودانا (تحقق OTP بالبريد الإلكتروني عبر Google Apps Script)
+// server.js - سيرفر سودانا (تحقق OTP بالبريد الإلكتروني + تخزين دائم للفيديوهات على Cloudinary)
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
@@ -7,6 +7,7 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const mongoose = require('mongoose');
+const cloudinary = require('cloudinary').v2;
 const connectDB = require('./db');
 
 const app = express();
@@ -14,31 +15,36 @@ const PORT = process.env.PORT || 3000;
 
 connectDB();
 
+// إعداد Cloudinary
+const cloudinaryEnabled = Boolean(
+  process.env.CLOUDINARY_CLOUD_NAME &&
+  process.env.CLOUDINARY_API_KEY &&
+  process.env.CLOUDINARY_API_SECRET
+);
+
+if (cloudinaryEnabled) {
+  cloudinary.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+    api_key: process.env.CLOUDINARY_API_KEY,
+    api_secret: process.env.CLOUDINARY_API_SECRET
+  });
+}
+
 app.use(cors());
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
-// مجلد لحفظ الفيديوهات المرفوعة (ملاحظة: غير دائم في خطط Render المجانية)
+// مجلد محلي احتياطي/توافق مع روابط قديمة فقط (غير دائم على Render المجاني)
 const uploadDir = path.join(__dirname, 'uploads');
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
 app.use('/uploads', express.static(uploadDir));
 
-// إعداد multer لرفع الفيديوهات فقط
-const storage = multer.diskStorage({
-  destination: function (req, file, cb) {
-    cb(null, uploadDir);
-  },
-  filename: function (req, file, cb) {
-    const ext = path.extname(file.originalname).toLowerCase() || '.mp4';
-    cb(null, 'vid_' + Date.now() + '_' + Math.round(Math.random() * 1e6) + ext);
-  }
-});
-
+// إعداد multer في الذاكرة لرفع الفيديوهات فقط إلى Cloudinary
 const allowedVideoExts = ['.mp4', '.webm', '.mov', '.mkv', '.avi', '.3gp', '.m4v'];
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 100 * 1024 * 1024 },
   fileFilter: function (req, file, cb) {
     const ext = path.extname(file.originalname || '').toLowerCase();
@@ -49,6 +55,37 @@ const upload = multer({
     cb(new Error('الملف المرفوع يجب أن يكون فيديو فقط'));
   }
 });
+
+function uploadBufferToCloudinary(buffer, folder = 'sodana_videos') {
+  return new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(
+      {
+        folder,
+        resource_type: 'video',
+        chunk_size: 6000000
+      },
+      (error, result) => {
+        if (error) return reject(error);
+        resolve(result);
+      }
+    );
+    stream.end(buffer);
+  });
+}
+
+function extractCloudinaryPublicId(videoUrl) {
+  try {
+    if (!videoUrl || !videoUrl.includes('res.cloudinary.com')) return '';
+    const urlObj = new URL(videoUrl);
+    const uploadIdx = urlObj.pathname.indexOf('/upload/');
+    if (uploadIdx === -1) return '';
+    let rest = urlObj.pathname.slice(uploadIdx + '/upload/'.length);
+    rest = rest.replace(/^v\d+\//, '');
+    return rest.replace(/\.[^/.]+$/, '');
+  } catch (_) {
+    return '';
+  }
+}
 
 function hashPassword(password) {
   return crypto.createHash('sha256').update(String(password)).digest('hex');
@@ -125,6 +162,7 @@ const postSchema = new mongoose.Schema({
   userName: { type: String, default: 'مستخدم' },
   city: { type: String, default: 'السودان' },
   videoUrl: { type: String, required: true },
+  publicId: { type: String, default: '' },
   likes: { type: Number, default: 0 },
   comments: [
     {
@@ -167,7 +205,7 @@ const followSchema = new mongoose.Schema({
 
 const otpSchema = new mongoose.Schema({
   email: { type: String, required: true, index: true },
-  purpose: { type: String, default: 'signup' }, // 'signup' | 'forgot'
+  purpose: { type: String, default: 'signup' },
   code: { type: String, required: true },
   attempts: { type: Number, default: 0 },
   expiresAt: { type: Date, required: true, index: { expireAfterSeconds: 0 } }
@@ -202,7 +240,8 @@ app.get('/', (req, res) => {
     status: 'ok',
     message: 'سيرفر سودانا شغال ✅',
     otpChannel: 'email',
-    emailConfigured: Boolean(String(process.env.EMAIL_WEBHOOK_URL || '').trim())
+    emailConfigured: Boolean(String(process.env.EMAIL_WEBHOOK_URL || '').trim()),
+    storageProvider: cloudinaryEnabled ? 'cloudinary' : 'local_fallback'
   });
 });
 
@@ -426,8 +465,15 @@ app.post('/api/posts', (req, res) => {
         return res.status(400).json({ error: 'لم يتم إرسال ملف فيديو' });
       }
 
-      const baseUrl = `${req.protocol}://${req.get('host')}`;
-      const videoUrl = `${baseUrl}/uploads/${req.file.filename}`;
+      if (!cloudinaryEnabled) {
+        return res.status(500).json({
+          error: 'إعدادات Cloudinary غير مكتملة في متغيرات البيئة (CLOUD_NAME / API_KEY / API_SECRET)'
+        });
+      }
+
+      const cloudResult = await uploadBufferToCloudinary(req.file.buffer);
+      const videoUrl = cloudResult.secure_url;
+      const publicId = cloudResult.public_id || '';
 
       const newPost = await Post.create({
         text: req.body.text || 'فيديو جديد',
@@ -435,13 +481,14 @@ app.post('/api/posts', (req, res) => {
         userName: req.body.userName || req.body.user || 'مستخدم',
         city: req.body.city || 'السودان',
         videoUrl,
+        publicId,
         time: Date.now()
       });
 
       res.status(201).json({ post: newPost });
     } catch (e) {
-      console.error(e);
-      res.status(500).json({ error: 'فشل حفظ الفيديو' });
+      console.error('upload post error:', e);
+      res.status(500).json({ error: e.message || 'فشل حفظ الفيديو' });
     }
   });
 });
@@ -450,6 +497,15 @@ app.delete('/api/posts/:id', async (req, res) => {
   try {
     const post = await Post.findByIdAndDelete(req.params.id);
     if (!post) return res.status(404).json({ error: 'الفيديو غير موجود' });
+
+    const pubId = post.publicId || extractCloudinaryPublicId(post.videoUrl);
+    if (cloudinaryEnabled && pubId) {
+      try {
+        await cloudinary.uploader.destroy(pubId, { resource_type: 'video' });
+      } catch (e) {
+        console.warn('cloudinary delete warning:', e.message);
+      }
+    }
 
     if (post.videoUrl && post.videoUrl.includes('/uploads/')) {
       const fileName = post.videoUrl.split('/uploads/')[1];
@@ -649,7 +705,6 @@ app.post('/api/notifications', async (req, res) => {
   try {
     const { handle, list } = req.body;
 
-    // دعم صيغة profile.html (إرسال إشعار مفرد)
     if (!list && req.body && (req.body.text || req.body.type)) {
       const targetHandle = req.body.videoOwner || req.body.target || handle;
       if (!targetHandle) return res.status(400).json({ error: 'handle مطلوب' });
