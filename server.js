@@ -54,8 +54,15 @@ function hashPassword(password) {
   return crypto.createHash('sha256').update(String(password)).digest('hex');
 }
 
+function sanitizeEmail(email) {
+  return String(email || '')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .trim()
+    .toLowerCase();
+}
+
 function normalizeEmail(email) {
-  return String(email || '').trim().toLowerCase();
+  return sanitizeEmail(email);
 }
 
 function isValidEmail(email) {
@@ -85,24 +92,35 @@ function makeHandle(phone, name) {
 
 // === Email OTP (Google Apps Script Webhook) ===
 async function sendEmailOtp({ to, otp, subject, body }) {
-  const url = process.env.EMAIL_WEBHOOK_URL;
+  const cleanTo = sanitizeEmail(to);
+  const url = String(process.env.EMAIL_WEBHOOK_URL || '').trim();
   if (!url) {
     throw new Error('EMAIL_WEBHOOK_URL غير مضبوط في متغيرات البيئة');
   }
 
   const res = await fetch(url, {
     method: 'POST',
+    redirect: 'follow',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      to,
-      otp,
+      to: cleanTo,
+      email: cleanTo,
+      otp: String(otp).trim(),
+      code: String(otp).trim(),
       subject,
       body,
       secret: process.env.EMAIL_WEBHOOK_SECRET || ''
     })
   });
 
-  const data = await res.json().catch(() => ({}));
+  const rawText = await res.text();
+  let data = {};
+  try {
+    data = JSON.parse(rawText);
+  } catch (_) {
+    throw new Error(`Webhook returned non-JSON (status ${res.status}): ${rawText.slice(0, 160)}`);
+  }
+
   if (!res.ok || data.ok === false) {
     throw new Error(data.error || `Webhook failed with status ${res.status}`);
   }
@@ -194,7 +212,7 @@ app.get('/', (req, res) => {
     status: 'ok',
     message: 'سيرفر سودانا شغال ✅',
     otpChannel: 'email',
-    emailConfigured: Boolean(process.env.EMAIL_WEBHOOK_URL)
+    emailConfigured: Boolean(String(process.env.EMAIL_WEBHOOK_URL || '').trim())
   });
 });
 
