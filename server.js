@@ -1,4 +1,4 @@
-// server.js - سيرفر سودانا (تحقق واتساب فقط)
+// server.js - سيرفر سودانا (تحقق OTP بالبريد الإلكتروني عبر Google Apps Script)
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
@@ -7,14 +7,6 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const mongoose = require('mongoose');
-const pino = require('pino');
-const qrcodeTerminal = require('qrcode-terminal');
-const QRCode = require('qrcode');
-const {
-  default: makeWASocket,
-  useMultiFileAuthState,
-  DisconnectReason,
-} = require('@whiskeysockets/baileys');
 const connectDB = require('./db');
 
 const app = express();
@@ -62,6 +54,14 @@ function hashPassword(password) {
   return crypto.createHash('sha256').update(String(password)).digest('hex');
 }
 
+function normalizeEmail(email) {
+  return String(email || '').trim().toLowerCase();
+}
+
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizeEmail(email));
+}
+
 function normalizePhone(phone) {
   let digits = String(phone || '').replace(/\D/g, '');
   if (digits.startsWith('00')) digits = digits.slice(2);
@@ -83,58 +83,30 @@ function makeHandle(phone, name) {
   return '@' + (base || ('sodana_' + Math.floor(1000 + Math.random() * 9000)));
 }
 
-// === WhatsApp (Baileys) Session ===
-let waSock = null;
-let isWaReady = false;
-let latestQrDataUrl = null;
-let waStatus = 'initializing';
-const waAuthDir = path.join(__dirname, 'wa_auth_info');
+// === Email OTP (Google Apps Script Webhook) ===
+async function sendEmailOtp({ to, otp, subject, body }) {
+  const url = process.env.EMAIL_WEBHOOK_URL;
+  if (!url) {
+    throw new Error('EMAIL_WEBHOOK_URL غير مضبوط في متغيرات البيئة');
+  }
 
-async function initWhatsApp() {
-  try {
-    waStatus = 'connecting';
-    const { state, saveCreds } = await useMultiFileAuthState(waAuthDir);
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      to,
+      otp,
+      subject,
+      body,
+      secret: process.env.EMAIL_WEBHOOK_SECRET || ''
+    })
+  });
 
-    waSock = makeWASocket({
-      auth: state,
-      logger: pino({ level: 'silent' }),
-    });
-
-    waSock.ev.on('creds.update', saveCreds);
-
-    waSock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
-      if (qr) {
-        waStatus = 'qr_ready';
-        latestQrDataUrl = await QRCode.toDataURL(qr);
-        console.log('WhatsApp QR جاهز - افتح /api/otp/qr لمسحه');
-        qrcodeTerminal.generate(qr, { small: true });
-      }
-
-      if (connection === 'open') {
-        isWaReady = true;
-        latestQrDataUrl = null;
-        waStatus = 'connected';
-        console.log('WhatsApp متصل وجاهز ✅');
-      } else if (connection === 'close') {
-        isWaReady = false;
-        waStatus = 'disconnected';
-        const statusCode = lastDisconnect?.error?.output?.statusCode;
-        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-        if (shouldReconnect) {
-          setTimeout(initWhatsApp, 3000);
-        } else {
-          waStatus = 'logged_out';
-          console.log('تم تسجيل الخروج من WhatsApp؛ احذف wa_auth_info لإعادة الربط');
-        }
-      }
-    });
-  } catch (err) {
-    waStatus = 'error';
-    console.error('WhatsApp init error:', err.message);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || `Webhook failed with status ${res.status}`);
   }
 }
-
-initWhatsApp();
 
 // === Models ===
 const postSchema = new mongoose.Schema({
@@ -164,6 +136,7 @@ const postSchema = new mongoose.Schema({
 
 const userSchema = new mongoose.Schema({
   user: { type: String, unique: true, required: true },
+  email: { type: String, unique: true, sparse: true, index: true },
   phone: { type: String, unique: true, sparse: true, index: true },
   passwordHash: { type: String },
   name: String,
@@ -184,7 +157,8 @@ const followSchema = new mongoose.Schema({
 });
 
 const otpSchema = new mongoose.Schema({
-  phone: { type: String, required: true, index: true },
+  email: { type: String, required: true, index: true },
+  phone: { type: String, default: '' },
   purpose: { type: String, default: 'signup' }, // 'signup' | 'forgot'
   code: { type: String, required: true },
   attempts: { type: Number, default: 0 },
@@ -219,93 +193,81 @@ app.get('/', (req, res) => {
   res.json({
     status: 'ok',
     message: 'سيرفر سودانا شغال ✅',
-    whatsapp: { ready: isWaReady, status: waStatus }
+    otpChannel: 'email',
+    emailConfigured: Boolean(process.env.EMAIL_WEBHOOK_URL)
   });
 });
 
-// تحويل مختصر لصفحة QR
-app.get('/qr', (req, res) => res.redirect('/api/otp/qr'));
-
-// === WhatsApp OTP Routes ===
-app.get('/api/otp/qr', (req, res) => {
-  if (isWaReady) {
-    return res.send('<h3 style="font-family:sans-serif;text-align:center;margin-top:40px">WhatsApp متصل بالفعل ✅</h3>');
-  }
-  if (!latestQrDataUrl) {
-    return res.send(`<h3 style="font-family:sans-serif;text-align:center;margin-top:40px">جاري توليد QR (${waStatus})... حدّث الصفحة بعد ثوانٍ</h3>`);
-  }
-  res.send(`
-    <div style="font-family:sans-serif;text-align:center;margin-top:30px">
-      <h2>امسح كود واتساب لربط سودانا</h2>
-      <img src="${latestQrDataUrl}" style="width:280px;height:280px" />
-      <p>الحالة: ${waStatus}</p>
-    </div>
-  `);
-});
-
+// === Email OTP Routes ===
 app.post('/api/otp/send', async (req, res) => {
   try {
-    if (!isWaReady || !waSock) {
-      return res.status(503).json({ error: 'جلسة واتساب غير متصلة بعد', waStatus });
-    }
-
+    const email = normalizeEmail(req.body.email);
     const phone = normalizePhone(req.body.phone);
     const purpose = req.body.purpose === 'forgot' ? 'forgot' : 'signup';
 
-    if (!phone || phone.length < 10) {
-      return res.status(400).json({ error: 'رقم الهاتف غير صحيح' });
+    if (!isValidEmail(email)) {
+      return res.status(400).json({ error: 'البريد الإلكتروني غير صحيح' });
     }
 
     if (purpose === 'forgot') {
-      const existing = await User.findOne({ phone });
+      const existing = await User.findOne({ email });
       if (!existing) {
-        return res.status(404).json({ error: 'لا يوجد حساب مسجل بهذا الرقم' });
+        return res.status(404).json({ error: 'لا يوجد حساب مسجل بهذا البريد الإلكتروني' });
       }
-    }
-
-    // التحقق من وجود الرقم على واتساب (إن كانت الدالة متاحة في النسخة)
-    let jid = `${phone}@s.whatsapp.net`;
-    if (typeof waSock.onWhatsApp === 'function') {
-      const check = await waSock.onWhatsApp(phone);
-      if (!Array.isArray(check) || !check[0] || !check[0].exists) {
-        return res.status(400).json({ error: 'هذا الرقم غير مسجل في واتساب' });
+    } else {
+      const existsByEmail = await User.findOne({ email });
+      if (existsByEmail) {
+        return res.status(409).json({ error: 'هذا البريد الإلكتروني مسجل مسبقاً' });
       }
-      jid = check[0].jid || jid;
+      if (phone) {
+        const existsByPhone = await User.findOne({ phone });
+        if (existsByPhone) {
+          return res.status(409).json({ error: 'رقم الهاتف مسجل مسبقاً' });
+        }
+      }
     }
 
     const code = String(Math.floor(100000 + Math.random() * 900000));
-    const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
 
     await OtpCode.findOneAndUpdate(
-      { phone, purpose },
-      { $set: { phone, purpose, code, attempts: 0, expiresAt } },
+      { email, purpose },
+      { $set: { email, phone, purpose, code, attempts: 0, expiresAt } },
       { upsert: true, new: true }
     );
 
-    await waSock.sendMessage(jid, {
-      text: `كود تأكيد حسابك في سودانا: ${code}\nصالح لمدة 5 دقائق. لا تشاركه مع أي شخص.`
-    });
+    const subject =
+      purpose === 'forgot'
+        ? 'استعادة كلمة السر - سودانا (Sodana)'
+        : 'تأكيد إنشاء الحساب - سودانا (Sodana)';
 
-    res.json({ ok: true, message: 'تم إرسال رمز التحقق عبر واتساب' });
+    const body =
+      `مرحباً بك في سودانا،\n\n` +
+      `رمز التحقق الخاص بك هو: ${code}\n` +
+      `صالح لمدة 10 دقائق. لا تشاركه مع أي شخص.`;
+
+    await sendEmailOtp({ to: email, otp: code, subject, body });
+
+    res.json({ ok: true, message: 'تم إرسال رمز التحقق إلى بريدك الإلكتروني' });
   } catch (err) {
-    console.error('whatsapp otp send error:', err);
-    res.status(500).json({ error: 'فشل إرسال رمز التحقق عبر واتساب' });
+    console.error('email otp send error:', err);
+    res.status(500).json({ error: err.message || 'فشل إرسال رمز التحقق عبر البريد الإلكتروني' });
   }
 });
 
 app.post('/api/otp/verify', async (req, res) => {
   try {
-    const phone = normalizePhone(req.body.phone);
+    const email = normalizeEmail(req.body.email);
     const code = String(req.body.code || '').trim();
     const purpose = req.body.purpose === 'forgot' ? 'forgot' : 'signup';
 
-    if (!phone || !code) {
-      return res.status(400).json({ error: 'رقم الهاتف ورمز التحقق مطلوبان' });
+    if (!isValidEmail(email) || !code) {
+      return res.status(400).json({ error: 'البريد الإلكتروني ورمز التحقق مطلوبان' });
     }
 
-    const record = await OtpCode.findOne({ phone, purpose });
+    const record = await OtpCode.findOne({ email, purpose });
     if (!record) {
-      return res.status(400).json({ error: 'لا يوجد رمز مرسل لهذا الرقم' });
+      return res.status(400).json({ error: 'لا يوجد رمز مرسل لهذا البريد' });
     }
     if (Date.now() > new Date(record.expiresAt).getTime()) {
       await OtpCode.deleteOne({ _id: record._id });
@@ -323,32 +285,38 @@ app.post('/api/otp/verify', async (req, res) => {
 
     res.json({ ok: true, verified: true });
   } catch (err) {
-    console.error('whatsapp otp verify error:', err);
+    console.error('email otp verify error:', err);
     res.status(500).json({ error: 'فشل التحقق من الرمز' });
   }
 });
 
-// === Auth Routes (WhatsApp OTP - إلزامي) ===
+// === Auth Routes (Email OTP - إلزامي) ===
 app.post('/api/auth/signup', async (req, res) => {
   try {
+    const email = normalizeEmail(req.body.email);
     const phone = normalizePhone(req.body.phone);
     const password = String(req.body.password || '');
     const code = String(req.body.code || '').trim();
     const name = String(req.body.name || '').trim();
 
-    if (!phone || !password || !name) {
-      return res.status(400).json({ error: 'الاسم ورقم الهاتف وكلمة السر مطلوبة' });
+    if (!isValidEmail(email) || !phone || !password || !name) {
+      return res.status(400).json({ error: 'الاسم والبريد ورقم الهاتف وكلمة السر مطلوبة' });
     }
 
     if (!code) {
       return res.status(400).json({ error: 'رمز التحقق (OTP) مطلوب لإتمام التسجيل' });
     }
 
-    const record = await OtpCode.findOne({ phone, purpose: 'signup' });
+    const record = await OtpCode.findOne({ email, purpose: 'signup' });
     if (!record || record.code !== code || Date.now() > new Date(record.expiresAt).getTime()) {
       return res.status(400).json({ error: 'رمز التحقق غير صحيح أو منتهي الصلاحية' });
     }
     await OtpCode.deleteOne({ _id: record._id });
+
+    const existsByEmail = await User.findOne({ email });
+    if (existsByEmail) {
+      return res.status(409).json({ error: 'هذا البريد الإلكتروني مسجل مسبقاً' });
+    }
 
     const existsByPhone = await User.findOne({ phone });
     if (existsByPhone) {
@@ -363,6 +331,7 @@ app.post('/api/auth/signup', async (req, res) => {
 
     const created = await User.create({
       user: handle,
+      email,
       phone,
       passwordHash: hashPassword(password),
       name,
@@ -409,26 +378,26 @@ app.post('/api/auth/login', async (req, res) => {
 
 app.post('/api/auth/reset-password', async (req, res) => {
   try {
-    const phone = normalizePhone(req.body.phone);
+    const email = normalizeEmail(req.body.email);
     const code = String(req.body.code || '').trim();
     const newPassword = String(req.body.newPassword || '');
 
-    if (!phone || !newPassword) {
-      return res.status(400).json({ error: 'رقم الهاتف وكلمة السر الجديدة مطلوبة' });
+    if (!isValidEmail(email) || !newPassword) {
+      return res.status(400).json({ error: 'البريد الإلكتروني وكلمة السر الجديدة مطلوبان' });
     }
 
     if (!code) {
       return res.status(400).json({ error: 'رمز التحقق (OTP) مطلوب لإعادة تعيين كلمة السر' });
     }
 
-    const record = await OtpCode.findOne({ phone, purpose: 'forgot' });
+    const record = await OtpCode.findOne({ email, purpose: 'forgot' });
     if (!record || record.code !== code || Date.now() > new Date(record.expiresAt).getTime()) {
       return res.status(400).json({ error: 'رمز التحقق غير صحيح أو منتهي الصلاحية' });
     }
     await OtpCode.deleteOne({ _id: record._id });
 
     const updated = await User.findOneAndUpdate(
-      { phone },
+      { email },
       { $set: { passwordHash: hashPassword(newPassword) } },
       { new: true }
     );
