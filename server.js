@@ -69,19 +69,11 @@ function isValidEmail(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizeEmail(email));
 }
 
-function normalizePhone(phone) {
-  let digits = String(phone || '').replace(/\D/g, '');
-  if (digits.startsWith('00')) digits = digits.slice(2);
-  if (digits.startsWith('0') && digits.length === 10) {
-    digits = '249' + digits.slice(1);
-  }
-  return digits;
-}
-
-function makeHandle(phone, name) {
-  const cleanPhone = normalizePhone(phone);
-  if (cleanPhone) {
-    return '@sd_' + cleanPhone.slice(-6);
+function makeHandle(email, name) {
+  const cleanEmail = normalizeEmail(email);
+  if (cleanEmail) {
+    const localPart = cleanEmail.split('@')[0].replace(/[^a-z0-9_]/g, '').slice(0, 12);
+    if (localPart) return '@sd_' + localPart;
   }
   const base = String(name || 'user')
     .toLowerCase()
@@ -155,7 +147,6 @@ const postSchema = new mongoose.Schema({
 const userSchema = new mongoose.Schema({
   user: { type: String, unique: true, required: true },
   email: { type: String, unique: true, sparse: true, index: true },
-  phone: { type: String, unique: true, sparse: true, index: true },
   passwordHash: { type: String },
   name: String,
   country: String,
@@ -176,7 +167,6 @@ const followSchema = new mongoose.Schema({
 
 const otpSchema = new mongoose.Schema({
   email: { type: String, required: true, index: true },
-  phone: { type: String, default: '' },
   purpose: { type: String, default: 'signup' }, // 'signup' | 'forgot'
   code: { type: String, required: true },
   attempts: { type: Number, default: 0 },
@@ -220,7 +210,6 @@ app.get('/', (req, res) => {
 app.post('/api/otp/send', async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email);
-    const phone = normalizePhone(req.body.phone);
     const purpose = req.body.purpose === 'forgot' ? 'forgot' : 'signup';
 
     if (!isValidEmail(email)) {
@@ -237,12 +226,6 @@ app.post('/api/otp/send', async (req, res) => {
       if (existsByEmail) {
         return res.status(409).json({ error: 'هذا البريد الإلكتروني مسجل مسبقاً' });
       }
-      if (phone) {
-        const existsByPhone = await User.findOne({ phone });
-        if (existsByPhone) {
-          return res.status(409).json({ error: 'رقم الهاتف مسجل مسبقاً' });
-        }
-      }
     }
 
     const code = String(Math.floor(100000 + Math.random() * 900000));
@@ -250,7 +233,7 @@ app.post('/api/otp/send', async (req, res) => {
 
     await OtpCode.findOneAndUpdate(
       { email, purpose },
-      { $set: { email, phone, purpose, code, attempts: 0, expiresAt } },
+      { $set: { email, purpose, code, attempts: 0, expiresAt } },
       { upsert: true, new: true }
     );
 
@@ -312,13 +295,12 @@ app.post('/api/otp/verify', async (req, res) => {
 app.post('/api/auth/signup', async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email);
-    const phone = normalizePhone(req.body.phone);
     const password = String(req.body.password || '');
     const code = String(req.body.code || '').trim();
     const name = String(req.body.name || '').trim();
 
-    if (!isValidEmail(email) || !phone || !password || !name) {
-      return res.status(400).json({ error: 'الاسم والبريد ورقم الهاتف وكلمة السر مطلوبة' });
+    if (!isValidEmail(email) || !password || !name) {
+      return res.status(400).json({ error: 'الاسم والبريد الإلكتروني وكلمة السر مطلوبة' });
     }
 
     if (!code) {
@@ -336,12 +318,7 @@ app.post('/api/auth/signup', async (req, res) => {
       return res.status(409).json({ error: 'هذا البريد الإلكتروني مسجل مسبقاً' });
     }
 
-    const existsByPhone = await User.findOne({ phone });
-    if (existsByPhone) {
-      return res.status(409).json({ error: 'هذا الرقم مسجل مسبقاً، قم بتسجيل الدخول' });
-    }
-
-    let handle = makeHandle(phone, name);
+    let handle = makeHandle(email, name);
     const existsByHandle = await User.findOne({ user: handle });
     if (existsByHandle) {
       handle = handle + '_' + Math.floor(10 + Math.random() * 89);
@@ -350,7 +327,6 @@ app.post('/api/auth/signup', async (req, res) => {
     const created = await User.create({
       user: handle,
       email,
-      phone,
       passwordHash: hashPassword(password),
       name,
       country: req.body.country || 'السودان',
@@ -374,16 +350,16 @@ app.post('/api/auth/signup', async (req, res) => {
 
 app.post('/api/auth/login', async (req, res) => {
   try {
-    const phone = normalizePhone(req.body.phone);
+    const email = normalizeEmail(req.body.email);
     const password = String(req.body.password || '');
 
-    if (!phone || !password) {
-      return res.status(400).json({ error: 'رقم الهاتف وكلمة السر مطلوبان' });
+    if (!isValidEmail(email) || !password) {
+      return res.status(400).json({ error: 'البريد الإلكتروني وكلمة السر مطلوبان' });
     }
 
-    const found = await User.findOne({ phone });
+    const found = await User.findOne({ email });
     if (!found || !found.passwordHash || found.passwordHash !== hashPassword(password)) {
-      return res.status(401).json({ error: 'رقم الهاتف أو كلمة السر غير صحيحة' });
+      return res.status(401).json({ error: 'البريد الإلكتروني أو كلمة السر غير صحيحة' });
     }
 
     const safeUser = found.toObject();
