@@ -1,4 +1,4 @@
-// server.js - سيرفر سودانا (تحقق OTP بالبريد الإلكتروني + تخزين دائم للفيديوهات على Cloudinary)
+// server.js - سيرفر سودانا (تحقق OTP بالبريد الإلكتروني + تخزين دائم للفيديوهات على MongoDB GridFS)
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
@@ -7,7 +7,7 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const mongoose = require('mongoose');
-const cloudinary = require('cloudinary').v2;
+const { GridFSBucket, ObjectId } = require('mongodb');
 const connectDB = require('./db');
 
 const app = express();
@@ -15,37 +15,30 @@ const PORT = process.env.PORT || 3000;
 
 connectDB();
 
-// إعداد Cloudinary
-const cloudinaryEnabled = Boolean(
-  process.env.CLOUDINARY_CLOUD_NAME &&
-  process.env.CLOUDINARY_API_KEY &&
-  process.env.CLOUDINARY_API_SECRET
-);
-
-if (cloudinaryEnabled) {
-  cloudinary.config({
-    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-    api_key: process.env.CLOUDINARY_API_KEY,
-    api_secret: process.env.CLOUDINARY_API_SECRET
+let videoBucket = null;
+mongoose.connection.once('open', () => {
+  videoBucket = new GridFSBucket(mongoose.connection.db, {
+    bucketName: 'videos'
   });
-}
+  console.log('GridFS videos bucket جاهز ✅');
+});
 
 app.use(cors());
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
-// مجلد محلي احتياطي/توافق مع روابط قديمة فقط (غير دائم على Render المجاني)
+// مجلد محلي احتياطي للتوافق مع روابط قديمة فقط (غير دائم على Render المجاني)
 const uploadDir = path.join(__dirname, 'uploads');
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
 app.use('/uploads', express.static(uploadDir));
 
-// إعداد multer في الذاكرة لرفع الفيديوهات فقط إلى Cloudinary
+// إعداد multer في الذاكرة لرفع الفيديوهات إلى GridFS (حد 25MB لحماية ذاكرة Render)
 const allowedVideoExts = ['.mp4', '.webm', '.mov', '.mkv', '.avi', '.3gp', '.m4v'];
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 100 * 1024 * 1024 },
+  limits: { fileSize: 25 * 1024 * 1024 },
   fileFilter: function (req, file, cb) {
     const ext = path.extname(file.originalname || '').toLowerCase();
     const isVideoMime = (file.mimetype || '').startsWith('video/');
@@ -55,37 +48,6 @@ const upload = multer({
     cb(new Error('الملف المرفوع يجب أن يكون فيديو فقط'));
   }
 });
-
-function uploadBufferToCloudinary(buffer, folder = 'sodana_videos') {
-  return new Promise((resolve, reject) => {
-    const stream = cloudinary.uploader.upload_stream(
-      {
-        folder,
-        resource_type: 'video',
-        chunk_size: 6000000
-      },
-      (error, result) => {
-        if (error) return reject(error);
-        resolve(result);
-      }
-    );
-    stream.end(buffer);
-  });
-}
-
-function extractCloudinaryPublicId(videoUrl) {
-  try {
-    if (!videoUrl || !videoUrl.includes('res.cloudinary.com')) return '';
-    const urlObj = new URL(videoUrl);
-    const uploadIdx = urlObj.pathname.indexOf('/upload/');
-    if (uploadIdx === -1) return '';
-    let rest = urlObj.pathname.slice(uploadIdx + '/upload/'.length);
-    rest = rest.replace(/^v\d+\//, '');
-    return rest.replace(/\.[^/.]+$/, '');
-  } catch (_) {
-    return '';
-  }
-}
 
 function hashPassword(password) {
   return crypto.createHash('sha256').update(String(password)).digest('hex');
@@ -162,7 +124,7 @@ const postSchema = new mongoose.Schema({
   userName: { type: String, default: 'مستخدم' },
   city: { type: String, default: 'السودان' },
   videoUrl: { type: String, required: true },
-  publicId: { type: String, default: '' },
+  videoFileId: { type: String, default: '' },
   likes: { type: Number, default: 0 },
   comments: [
     {
@@ -241,8 +203,58 @@ app.get('/', (req, res) => {
     message: 'سيرفر سودانا شغال ✅',
     otpChannel: 'email',
     emailConfigured: Boolean(String(process.env.EMAIL_WEBHOOK_URL || '').trim()),
-    storageProvider: cloudinaryEnabled ? 'cloudinary' : 'local_fallback'
+    storageProvider: videoBucket ? 'gridfs' : 'initializing'
   });
+});
+
+// بث الفيديو من GridFS مع دعم Range
+app.get('/api/videos/:id', async (req, res) => {
+  try {
+    if (!videoBucket) return res.status(503).send('Storage not ready');
+    if (!ObjectId.isValid(req.params.id)) return res.status(400).send('Invalid video id');
+
+    const _id = new ObjectId(req.params.id);
+    const files = await mongoose.connection.db
+      .collection('videos.files')
+      .find({ _id })
+      .toArray();
+
+    if (!files.length) return res.status(404).send('Video not found');
+
+    const file = files[0];
+    const fileSize = file.length;
+    const contentType = file.contentType || 'video/mp4';
+    const range = req.headers.range;
+
+    if (range) {
+      const parts = range.replace(/bytes=/, '').split('-');
+      const start = parseInt(parts[0], 10);
+      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+
+      if (start >= fileSize || end >= fileSize) {
+        return res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
+      }
+
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': end - start + 1,
+        'Content-Type': contentType
+      });
+
+      videoBucket.openDownloadStream(_id, { start, end: end + 1 }).pipe(res);
+    } else {
+      res.writeHead(200, {
+        'Content-Length': fileSize,
+        'Content-Type': contentType,
+        'Accept-Ranges': 'bytes'
+      });
+      videoBucket.openDownloadStream(_id).pipe(res);
+    }
+  } catch (err) {
+    console.error('gridfs stream error:', err);
+    res.status(500).send('Error streaming video');
+  }
 });
 
 // === Email OTP Routes ===
@@ -464,16 +476,24 @@ app.post('/api/posts', (req, res) => {
       if (!req.file) {
         return res.status(400).json({ error: 'لم يتم إرسال ملف فيديو' });
       }
-
-      if (!cloudinaryEnabled) {
-        return res.status(500).json({
-          error: 'إعدادات Cloudinary غير مكتملة في متغيرات البيئة (CLOUD_NAME / API_KEY / API_SECRET)'
-        });
+      if (!videoBucket) {
+        return res.status(503).json({ error: 'قاعدة البيانات غير جاهزة بعد' });
       }
 
-      const cloudResult = await uploadBufferToCloudinary(req.file.buffer);
-      const videoUrl = cloudResult.secure_url;
-      const publicId = cloudResult.public_id || '';
+      const ext = path.extname(req.file.originalname || '').toLowerCase() || '.mp4';
+      const filename = `vid_${Date.now()}_${Math.round(Math.random() * 1e6)}${ext}`;
+
+      const fileId = await new Promise((resolve, reject) => {
+        const uploadStream = videoBucket.openUploadStream(filename, {
+          contentType: req.file.mimetype || 'video/mp4'
+        });
+        uploadStream.on('error', reject);
+        uploadStream.on('finish', () => resolve(uploadStream.id));
+        uploadStream.end(req.file.buffer);
+      });
+
+      const baseUrl = `${req.protocol}://${req.get('host')}`;
+      const videoUrl = `${baseUrl}/api/videos/${fileId}`;
 
       const newPost = await Post.create({
         text: req.body.text || 'فيديو جديد',
@@ -481,14 +501,14 @@ app.post('/api/posts', (req, res) => {
         userName: req.body.userName || req.body.user || 'مستخدم',
         city: req.body.city || 'السودان',
         videoUrl,
-        publicId,
+        videoFileId: String(fileId),
         time: Date.now()
       });
 
       res.status(201).json({ post: newPost });
     } catch (e) {
-      console.error('upload post error:', e);
-      res.status(500).json({ error: e.message || 'فشل حفظ الفيديو' });
+      console.error('gridfs upload error:', e);
+      res.status(500).json({ error: e.message || 'فشل حفظ الفيديو في GridFS' });
     }
   });
 });
@@ -498,12 +518,11 @@ app.delete('/api/posts/:id', async (req, res) => {
     const post = await Post.findByIdAndDelete(req.params.id);
     if (!post) return res.status(404).json({ error: 'الفيديو غير موجود' });
 
-    const pubId = post.publicId || extractCloudinaryPublicId(post.videoUrl);
-    if (cloudinaryEnabled && pubId) {
+    if (videoBucket && post.videoFileId && ObjectId.isValid(post.videoFileId)) {
       try {
-        await cloudinary.uploader.destroy(pubId, { resource_type: 'video' });
+        await videoBucket.delete(new ObjectId(post.videoFileId));
       } catch (e) {
-        console.warn('cloudinary delete warning:', e.message);
+        console.warn('gridfs delete warning:', e.message);
       }
     }
 
